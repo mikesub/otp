@@ -8,14 +8,21 @@ number), pushes to origin main, and sends a Telegram message.
 
     check_episode.py            normal run
     check_episode.py --dry-run  show what would be added; no edits, no push, no ping
+
+The Mac may be asleep or offline at run time (launchd fires a missed run on
+wake, often before the network is back). So it waits a few minutes for the
+network, and if it never comes, or drops mid-run, it logs one line and exits
+quietly: no traceback, no Telegram. The next run picks up where this one left.
 """
 
 import html
 import json
 import re
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import traceback
 import urllib.parse
 import urllib.request
@@ -30,16 +37,44 @@ CLAUDE = "/opt/homebrew/bin/claude"
 GIT = "/opt/homebrew/bin/git"
 UA = "Mozilla/5.0 (otp-check)"
 NS = {"content": "http://purl.org/rss/1.0/modules/content/"}
+HOSTS = ["github.com", "ontakingpictures.com"]
+NET_WAIT = 180  # seconds to wait for the network after wake
 
 
 def log(msg):
-    print(msg, flush=True)
+    print(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {msg}", flush=True)
+
+
+def online():
+    try:
+        for host in HOSTS:
+            socket.create_connection((host, 443), timeout=5).close()
+        return True
+    except OSError:
+        return False
+
+
+def wait_for_network():
+    deadline = time.monotonic() + NET_WAIT
+    while not online():
+        if time.monotonic() > deadline:
+            return False
+        time.sleep(10)
+    return True
+
+
+def run(cmd, **kw):
+    """Run cmd; on failure raise with its stderr, which capture_output hides."""
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)
+    if r.returncode:
+        err = [l for l in (r.stderr or r.stdout).splitlines() if l.strip()]
+        raise RuntimeError(f"{Path(cmd[0]).name} {cmd[1]} failed: "
+                           + (" / ".join(err[-3:]) or f"exit {r.returncode}"))
+    return r.stdout
 
 
 def git(*args):
-    return subprocess.run(
-        [GIT, *args], cwd=REPO, check=True, capture_output=True, text=True
-    ).stdout.strip()
+    return run([GIT, *args], cwd=REPO).strip()
 
 
 def fetch(url):
@@ -105,11 +140,11 @@ Post text:
 def ask_photographer(ep):
     prompt = PROMPT.format(**ep)
     with tempfile.TemporaryDirectory() as tmp:
-        out = subprocess.run(
+        out = run(
             [CLAUDE, "-p", prompt, "--model", "sonnet", "--tools", "",
              "--strict-mcp-config", "--no-session-persistence"],
-            cwd=tmp, check=True, capture_output=True, text=True, timeout=300,
-        ).stdout
+            cwd=tmp, timeout=300,
+        )
     m = re.search(r"\{.*\}", out, re.S)
     if not m:
         raise RuntimeError(f"Claude gave no JSON for {ep['num']}: {out[:300]}")
@@ -211,13 +246,21 @@ def main(dry_run):
 
 if __name__ == "__main__":
     dry = "--dry-run" in sys.argv
+    if not wait_for_network():
+        log(f"offline for {NET_WAIT}s, skipped")
+        sys.exit(0)
     try:
         main(dry)
     except Exception as e:
-        traceback.print_exc()
+        if not online():
+            log(f"network dropped mid-run, skipped ({e})")
+            sys.exit(0)
+        log(f"FAILED: {e}")
+        if not isinstance(e, (RuntimeError, OSError)):
+            traceback.print_exc()
         if not dry:
             try:
                 telegram(f"OTP check failed: {e}\n\nLog: ~/Library/Logs/otp-check.log")
-            except Exception:
-                traceback.print_exc()
+            except Exception as e2:
+                log(f"also failed to ping Telegram: {e2}")
         sys.exit(1)
